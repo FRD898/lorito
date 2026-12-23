@@ -75,6 +75,8 @@ impl App {
     fn toggle(&mut self) {
         self.state = match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle | State::Error(_) => {
+                // If pw-record dies before writing, stopping must not transcribe the previous recording.
+                let _ = std::fs::remove_file(&self.wav);
                 // ponytail: PipeWire's recorder instead of an audio crate (no ALSA headers needed).
                 match Command::new("pw-record")
                     .args(["--rate", "16000", "--channels", "1", "--format", "s16"])
@@ -450,6 +452,22 @@ mod tests {
         drop(job_rx); // transcriber exited after a failed model load
         app.toggle();
         assert!(matches!(app.state, super::State::Error(_)));
+    }
+
+    #[test]
+    fn new_recording_discards_previous_one() {
+        let wav = std::env::temp_dir().join(format!("lorito-test-{}.wav", std::process::id()));
+        std::fs::write(&wav, "stale").unwrap();
+        let (mut app, _jobs) = app(super::State::Idle);
+        app.wav = wav.clone();
+        app.toggle();
+        if let super::State::Recording(child) = &mut app.state {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // Holds whether or not pw-record is installed and got to write anything.
+        assert_ne!(std::fs::read(&wav).unwrap_or_default(), b"stale");
+        let _ = std::fs::remove_file(wav);
     }
 
     #[test]
