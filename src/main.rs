@@ -13,10 +13,13 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams};
 use transcribe_rs::onnx::Quantization;
 
+/// Path in the user's private runtime directory.
+// No /tmp fallback: others could plant symlinks there, and Wayland and PipeWire need the variable anyway.
 fn runtime_path(name: &str) -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+        .filter(|dir| dir.is_absolute())
+        .expect("XDG_RUNTIME_DIR must be set to an absolute path")
         .join(name)
 }
 
