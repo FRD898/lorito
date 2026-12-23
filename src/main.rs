@@ -224,7 +224,7 @@ fn paster(texts: Receiver<String>) {
             eprintln!("portal unavailable, clipboard only: {e}");
         }
         for text in texts.iter() {
-            write_selection(false, TEXT, text.as_bytes());
+            write_selection(false, &Selection::text(&text));
         }
     });
 }
@@ -247,8 +247,8 @@ async fn paste_via_portal(texts: &Receiver<String>) -> ashpd::Result<()> {
     // ponytail: blocking recv inside a current-thread runtime; fine, nothing else runs here.
     for text in texts.iter() {
         let saved = [read_selection(false), read_selection(true)];
-        write_selection(false, TEXT, text.as_bytes());
-        write_selection(true, TEXT, text.as_bytes());
+        write_selection(false, &Selection::text(&text));
+        write_selection(true, &Selection::text(&text));
         for (code, state) in [
             (KEY_LEFTSHIFT, KeyState::Pressed),
             (KEY_INSERT, KeyState::Pressed),
@@ -262,7 +262,7 @@ async fn paste_via_portal(texts: &Receiver<String>) -> ashpd::Result<()> {
         for (primary, sel) in [false, true].into_iter().zip(saved) {
             // None (empty, or unreadable): clear, the transcript is in there now either way.
             match sel {
-                Some((mime, data)) => write_selection(primary, &mime, &data),
+                Some(sel) => write_selection(primary, &sel),
                 None => {
                     let _ = wl("wl-copy", primary).arg("--clear").status();
                 }
@@ -290,16 +290,39 @@ fn wl(bin: &str, primary: bool) -> Command {
     cmd
 }
 
-fn read_selection(primary: bool) -> Option<(String, Vec<u8>)> {
-    let types = wl("wl-paste", primary).arg("--list-types").output().ok()?;
-    let mime = pick_mime(&String::from_utf8_lossy(&types.stdout))?.to_string();
-    let out = wl("wl-paste", primary).args(["--no-newline", "--type", &mime]).output().ok()?;
-    out.status.success().then_some((mime, out.stdout))
+struct Selection {
+    mime: String,
+    data: Vec<u8>,
+    /// Offered with the hint password managers use to stay out of clipboard history.
+    sensitive: bool,
 }
 
-fn write_selection(primary: bool, mime: &str, data: &[u8]) {
-    if let Ok(mut c) = wl("wl-copy", primary).args(["--type", mime]).stdin(std::process::Stdio::piped()).spawn() {
-        let _ = c.stdin.take().unwrap().write_all(data);
+impl Selection {
+    fn text(text: &str) -> Self {
+        Self { mime: TEXT.into(), data: text.into(), sensitive: false }
+    }
+}
+
+fn is_sensitive(types: &str) -> bool {
+    types.lines().any(|t| t == "x-kde-passwordManagerHint")
+}
+
+fn read_selection(primary: bool) -> Option<Selection> {
+    let types = wl("wl-paste", primary).arg("--list-types").output().ok()?;
+    let types = String::from_utf8_lossy(&types.stdout);
+    let mime = pick_mime(&types)?.to_string();
+    let out = wl("wl-paste", primary).args(["--no-newline", "--type", &mime]).output().ok()?;
+    out.status.success().then(|| Selection { mime, data: out.stdout, sensitive: is_sensitive(&types) })
+}
+
+fn write_selection(primary: bool, sel: &Selection) {
+    let mut cmd = wl("wl-copy", primary);
+    if sel.sensitive {
+        // Needs wl-clipboard 2.3; older versions reject it, so the secret is not restored rather than exposed.
+        cmd.arg("--sensitive");
+    }
+    if let Ok(mut c) = cmd.args(["--type", &sel.mime]).stdin(std::process::Stdio::piped()).spawn() {
+        let _ = c.stdin.take().unwrap().write_all(&sel.data);
         let _ = c.wait();
     }
 }
@@ -488,6 +511,12 @@ mod tests {
         assert!(super::lock_instance(&path).is_none());
         // No re-lock-after-drop check: parallel tests fork, and a child holds the fd until exec.
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn detects_password_manager_hint() {
+        assert!(super::is_sensitive("text/plain\nx-kde-passwordManagerHint"));
+        assert!(!super::is_sensitive("text/plain;charset=utf-8\nTEXT"));
     }
 
     #[test]
